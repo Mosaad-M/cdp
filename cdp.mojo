@@ -186,9 +186,8 @@ def _kill_process(pid: Int32):
 
 
 def _spawn_chrome(chrome_path: String, port: Int, headless: Bool) raises -> Int32:
-    """Launch Chrome via fork()+execv(). Returns Chrome's PID."""
+    """Launch Chrome detached with stdio on /dev/null. Returns Chrome's PID."""
     var args = List[String]()
-    args.append(chrome_path)
     if headless:
         args.append("--headless=new")
     args.append("--remote-debugging-port=" + String(port))
@@ -202,6 +201,25 @@ def _spawn_chrome(chrome_path: String, port: Int, headless: Bool) raises -> Int3
     args.append("--disable-logging")
     args.append("--user-data-dir=/tmp/chrome-cdp-" + String(port))
     args.append("about:blank")
+    return _spawn_silent(chrome_path, args)
+
+
+def _spawn_silent(exe: String, exe_args: List[String]) raises -> Int32:
+    """fork()+execv() `exe exe_args...` in a new session with stdin, stdout and
+    stderr on /dev/null. Returns the child's PID.
+
+    The redirection is done by /bin/sh (`exec "$0" "$@" </dev/null ...`, with
+    exe and its arguments passed as positional parameters, so nothing is
+    quoted or interpreted). That avoids needing the descriptor number of a
+    /dev/null handle opened from Mojo, which FileHandle._get_raw_fd() returns
+    as an Int on Mojo 1.2 but as an opaque RawFileDescriptor on 1.3."""
+    var args = List[String]()
+    args.append("/bin/sh")
+    args.append("-c")
+    args.append('exec "$0" "$@" </dev/null >/dev/null 2>&1')
+    args.append(exe)
+    for i in range(len(exe_args)):
+        args.append(exe_args[i])
 
     var n = len(args)
 
@@ -230,32 +248,20 @@ def _spawn_chrome(chrome_path: String, port: Int, headless: Bool) raises -> Int3
     for k in range(8):
         argv[unsafe_offset=n * 8 + k] = 0
 
-    # Open /dev/null with std's open() before forking: Mojo's std declares
-    # open() and close() itself, and a program may declare each C function
-    # with one signature only, so cdp must not declare them. The child dup2()s
-    # it onto stdin/stdout/stderr; the parent closes its copy below.
-    var dev_null = open("/dev/null", "rw")
-    var null_fd = Int32(dev_null._get_raw_fd())
-
     var pid = external_call["fork", Int32]()
 
     if pid == 0:
-        # Child: detach, silence output, exec Chrome
+        # Child: detach, then exec /bin/sh (first arg), which silences stdio
         _ = external_call["setsid", Int32]()
-        _ = external_call["dup2", Int32](null_fd, Int32(0))
-        _ = external_call["dup2", Int32](null_fd, Int32(1))
-        _ = external_call["dup2", Int32](null_fd, Int32(2))
-        # pool starts with chrome_path (first arg)
         _ = external_call["execv", Int32](Int(pool), Int(argv))
         _ = external_call["_exit", Int32](Int32(1))
 
     # Parent: free buffers
-    dev_null.close()
     pool.unsafe_free()
     argv.unsafe_free()
 
     if pid < 0:
-        raise Error("cdp: fork() failed to launch Chrome")
+        raise Error("cdp: fork() failed to launch " + exe)
     return pid
 
 
@@ -267,7 +273,12 @@ def _find_header_int(headers: String, name: String) raises -> Optional[Int]:
         var line = lines[i]
         if line.byte_length() > name_len and String(line[byte=0:name_len]) == name:
             var rest = String(line[byte=name_len : line.byte_length()])
-            var colon = rest.find(":")
+            var colon = -1  # find() returns Int on Mojo 1.2, Optional[Int] on 1.3
+            var rb = rest.as_bytes()
+            for j in range(len(rb)):
+                if rb[j] == 58:
+                    colon = j
+                    break
             if colon >= 0:
                 var value = String(
                     rest[byte = colon + 1 : rest.byte_length()]

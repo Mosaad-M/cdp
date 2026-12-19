@@ -6,8 +6,9 @@
 # skipped if Chrome is unavailable.
 # ============================================================================
 
-from cdp import Browser, Page, chrome_available
+from cdp import Browser, Page, chrome_available, _spawn_silent
 from json import parse_json
+from std.time import monotonic, sleep
 
 
 # ============================================================================
@@ -42,6 +43,31 @@ def test_page_init() raises:
     var p = Page()
     assert_true(not p._connected, "not connected")
     assert_true(p._msg_id == 0, "msg_id starts at 0")
+
+
+def test_spawn_silent() raises:
+    """The child gets stdin/stdout/stderr on /dev/null and its arguments arrive
+    unmodified (no shell quoting). Needs no Chrome: it spawns /bin/sh."""
+    var out = "/tmp/cdp_spawn_silent_" + String(monotonic()) + ".out"
+    var script = (
+        # MARK lines must never reach this test's terminal
+        "echo CDP_MARKER_STDOUT; echo CDP_MARKER_STDERR >&2; "
+        'if [ /dev/stdin -ef /dev/null ] && [ /dev/stdout -ef /dev/null ] '
+        '&& [ /dev/stderr -ef /dev/null ]; then s=null; else s=other; fi; '
+        'printf "%s|%s" "$s" "$1" > "$2"'
+    )
+    var weird = "a b'c\"d $HOME `x` ;&|"
+    _ = _spawn_silent("/bin/sh", ["-c", script, "name", weird, out])
+    var got = String("")
+    for _ in range(100):
+        try:
+            got = open(out, "r").read()
+        except:
+            got = ""
+        if got.byte_length() > 0:
+            break
+        sleep(0.05)
+    assert_eq(got, "null|" + weird, "stdio on /dev/null, argument intact")
 
 
 # ============================================================================
@@ -180,6 +206,7 @@ def main() raises:
     print("-- Unit Tests --")
     run_test[test_browser_init]("browser init", passed, failed)
     run_test[test_page_init]("page init", passed, failed)
+    run_test[test_spawn_silent]("spawn_silent stdio + args", passed, failed)
 
     # Integration tests (require Chrome)
     var has_chrome = chrome_available()
